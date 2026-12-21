@@ -134,3 +134,7 @@ Intel/AMD processors.
 
 Batoz, J.-L., and Dhatt, G. (1979). Incremental displacement algorithms for nonlinear problems. *International Journal
 for Numerical Methods in Engineering*, 14(8), 1262–1267.
+
+## License
+
+MIT, see `LICENSE`.
