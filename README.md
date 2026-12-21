@@ -88,7 +88,9 @@ Tasks take batches of cells from a shared counter, so cells of unequal cost do n
 
 ## What makes a run fast
 
-Measured on shell models of 380,000 to 640,000 dofs (20 to 37 million matrix entries):
+Measured on shell models of 380,000 to 640,000 dofs (20 to 37 million matrix entries). The phase-by-phase timings at 1 to 32
+threads and the full list of guidelines are in [docs/multithreading_guidelines.md](docs/multithreading_guidelines.md).
+In short:
 
 1. **Replace the default solver first.** Pardiso was 7 to 12 times faster than a fresh UMFPACK factorization.
 2. **Reuse the symbolic analysis.** Pardiso's analysis was 4.0 s of a 5.0 s solve and does not speed up with threads;
