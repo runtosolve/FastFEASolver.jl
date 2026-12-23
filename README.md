@@ -55,6 +55,34 @@ Constrained dofs are the project's business: give them a zero residual and an id
   the change of a control displacement and Newton solves for the displacements and the load factor together, with two
   right-hand sides per factorization. The run passes a limit point and follows the unloading branch. The external load
   must be proportional to `t`.
+- `DisplacementControl([(dofs₁, w₁), (dofs₂, w₂), ...])`: several control groups. At the start of every increment the
+  group with the largest value controls it, read again from the committed displacements. With one group per support
+  (or per local failure zone), the zone that softens drives the run down the falling branch while the others unload;
+  one summed group can snap back there instead, because the unloading zones spring back as fast as the failing one
+  deforms. With more than one group the `.sta` file shows the group in charge of each increment.
+
+### Options for hard runs
+
+Contact, friction and plasticity give residual floors and sudden state changes that plain Newton does not get past.
+These `solve!` keywords are all off by default:
+
+| Keyword | Effect |
+|---|---|
+| `rtol_stag`, `stag_ratio = 0.9` | Accept an increment whose iterations stagnate (a step reduces the residual by less than `stag_ratio`) once the residual is below `rtol_stag × scale`. The state is evaluated again at the accepted iterate and accepted only if it is still below; each acceptance goes to the `.msg` file, their number to `out.n_stag`. |
+| `accept = (u, t, Δ) -> (ok, note)` | Physical check of a converged state before it is committed, e.g. how much plastic strain one increment may add. A rejected increment is cut as if it had not converged; `note` goes to the `.msg` file. |
+| `stop_drop` | End the run when the load factor has fallen to this fraction of its largest value (clearly past the peak). `out.t_max` is the largest load factor. |
+| `refresh_tangent = true` | Displacement control: each increment starts from a fresh tangent at the committed state, and the predictor also removes the residual left there (two solves). |
+| `line_search_tangent = true` | Line-search trials call `tangent!` instead of `residual!`, so the accepted trial's tangent is ready for the next iteration. For models whose residual call also updates internal state. |
+| `best_trial = true` (default) | When every line-search trial is worse than the current iterate, take the least bad one, not the last. |
+| `fhat` | Displacement control: the load pattern (external load per unit `t`, zero at constrained dofs). Default: found from two residual calls. |
+| `control_tol(Δ, s)`, `control_tol_stag(Δ, s)` | Displacement control: how close the control value must be to its target, for convergence and for a stagnation acceptance. |
+| `on_converged(nit)`, `on_stepback()` | Called after each converged increment (e.g. to write results) and after a step-back (e.g. to drop the stored results of the discarded increment). |
+| `describe_dof = i -> "..."`, `big_du` | Name the five largest corrections of a Newton step larger than `big_du`, and the five largest residuals left at a stagnation acceptance, in the `.msg` file. |
+
+Example: a shell model with two frictional contact pairs and plastic supports (0.7 to 1.0 million dofs) reached its real
+peak and the falling branch with displacement control by the larger of two support deflections, `rtol = 1e-4`,
+`rtol_stag = 1e-3` to `5e-3`, a plastic-strain `accept` check, `refresh_tangent`, `line_search_tangent`,
+`diverge_after = 2` and `stepback = true`.
 
 ### Linear solvers
 
@@ -122,12 +150,16 @@ With `base = "run1"` the solver writes, in the spirit of the ABAQUS `.sta` and `
 
 ## Tests
 
-`test/runtests.jl` (55 checks): the solvers reuse their analysis and detect a changed pattern; a nonlinear spring chain
+`test/runtests.jl` (75 checks): the solvers reuse their analysis and detect a changed pattern; a nonlinear spring chain
 matches its exact answer; a cyclic prescribed displacement on a plastic chain matches the analytic peak and elastic
 unloading; displacement control follows the exact curve of a snap-through truss past the limit point and through a
 snap-back, where load control stops; a run stopped with a STOP file and resumed from its checkpoint ends in the same
 state as an uninterrupted one; step-back recovery gets past a state that cannot be left; shortened line-search steps
-call only the residual; the threaded loop visits every cell once.
+call only the residual; two snap-through trusses controlled by the larger apex deflection pass the first truss's peak
+while the other unloads, and the control moves to the other truss when it overtakes; the run stops on a load drop,
+an `accept` check cuts large increments, and a fresh-tangent run follows the exact curve; a residual floor that
+Newton cannot remove is accepted with `rtol_stag`, and refused when the state does not reproduce it; the threaded
+loop visits every cell once.
 
 `test/pardiso_extension.jl` checks `MKLPardiso` against UMFPACK. It is run by hand, because MKL exists only for
 Intel/AMD processors.

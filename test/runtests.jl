@@ -217,6 +217,96 @@ end
     @test out.n_residual > 0 && out.n_residual == nres[] && out.n_tangent == ntan[]
 end
 
+"two shallow snap-through trusses side by side under the same load factor (dofs 1, 2 and 3, 4), with apex heights h1 and h2"
+function snap_pair(; h1 = 1.0, h2 = 1.1, EA = 1000.0, b = 10.0, ks = 0.5, P = 1.0)
+    trusses = [(h, sqrt(b^2 + h^2)) for h in (h1, h2)]
+    g(k, w) = (h = trusses[k][1]; L0 = trusses[k][2]; 2 * EA * (w^2 - 2h * w) / (2 * L0^2) * (w - h) / L0)
+    dg(k, w) = (h = trusses[k][1]; L0 = trusses[k][2]; EA / L0^3 * ((2w - 2h) * (w - h) + (w^2 - 2h * w)))
+    K = sparse(kron(Matrix(1.0I, 2, 2), ones(2, 2)))
+    function fill!(K, r, u, t, tangent)
+        for k in 1:2
+            i, j = 2k - 1, 2k
+            r[i] = g(k, u[i]) - ks * (u[j] - u[i]); r[j] = ks * (u[j] - u[i]) - P * t
+            tangent && (K[i, i] = dg(k, u[i]) + ks; K[i, j] = -ks; K[j, i] = -ks; K[j, j] = ks)
+        end
+        return nothing
+    end
+    return IncrementalProblem(K = K, residual! = (r, u, t) -> fill!(K, r, u, t, false), tangent! = (K, r, u, t) -> fill!(K, r, u, t, true)), (g, ks, P)
+end
+
+@testset "displacement control by the larger of two groups" begin
+    # control by the two apexes: the lower truss (h = 1) deflects more, peaks first and snaps; the other one unloads
+    prob, (g, ks, P) = snap_pair(); path = Tuple{Float64,Vector{Float64}}[]
+    ctl = DisplacementControl([([1], [1.0]), ([3], [1.0])])
+    out = solve!(prob; control = ctl, steps = StepControl(Δt = 0.05, Δt_max = 0.1, t_end = 1.9),
+                 rtol = 1e-10, callback = (t, u) -> (push!(path, (t, copy(u))); nothing))
+    @test out.converged && out.s[end] ≈ 1.9
+    @test all(isapprox(t * P, g(1, u[1]); atol = 1e-8) && isapprox(t * P, g(2, u[3]); atol = 1e-8) for (t, u) in path)   # both in equilibrium
+    @test all(u[1] >= u[3] - 1e-12 for (t, u) in path)                      # the lower truss deflects more: it is in charge
+    @test out.t_max ≈ maximum(g(1, w) for w in range(0, 1, 2001)) / P rtol = 2e-2       # through the peak of the lower truss
+    ipk = argmax(first.(path))
+    @test minimum(first.(path[ipk:end])) < 0.9 * out.t_max                  # past it the load falls,
+    @test minimum(u[3] for (t, u) in path[ipk:end]) < path[ipk][2][3]        # and the other truss unloads
+    # further on, the snapped truss stiffens and reloads past the other truss's peak: that one snaps too, overtakes,
+    # and takes over the control
+    prob, _ = snap_pair(); path = Tuple{Float64,Vector{Float64}}[]; dir = mktempdir()
+    out = solve!(prob; control = ctl, steps = StepControl(Δt = 0.05, Δt_max = 0.1, t_end = 2.4), rtol = 1e-10, base = joinpath(dir, "pair"),
+                 callback = (t, u) -> (push!(path, (t, copy(u))); nothing))
+    @test out.converged && out.s[end] ≈ 2.4 && path[end][2][3] ≈ 2.4 && path[end][2][3] > path[end][2][1]
+    @test all(isapprox(t * P, g(1, u[1]); atol = 1e-8) && isapprox(t * P, g(2, u[3]); atol = 1e-8) for (t, u) in path)
+    gcol = [parse(Int, split(l)[7]) for l in eachline(joinpath(dir, "pair.sta")) if occursin(r"^\s+\d+\s+\d+\s", l)]
+    @test gcol[1] == 1 && gcol[end] == 2
+    @test_throws ErrorException DisplacementControl([([1, 2], [1.0])])
+end
+
+@testset "stop on load drop, acceptance check, fresh tangent" begin
+    dir = mktempdir()
+    prob, _ = snap_truss()
+    ref = solve!(prob; control = DisplacementControl(1), steps = StepControl(Δt = 0.05, Δt_max = 0.1, t_end = 2.4), rtol = 1e-10)
+    prob, _ = snap_truss()
+    drop = solve!(prob; control = DisplacementControl(1), steps = StepControl(Δt = 0.05, Δt_max = 0.1, t_end = 2.4), rtol = 1e-10,
+                  stop_drop = 0.8, base = joinpath(dir, "drop"))
+    @test drop.converged && startswith(drop.reason, "load fell") && drop.t[end] <= 0.8 * drop.t_max && drop.t[end - 1] > 0.8 * drop.t_max
+    @test occursin("peak LPF", read(joinpath(dir, "drop.sta"), String))
+
+    prob, _ = snap_truss(); nacc = Ref(0)
+    chk = solve!(prob; control = DisplacementControl(1), steps = StepControl(Δt = 0.05, Δt_max = 0.1, t_end = 2.4), rtol = 1e-10, base = joinpath(dir, "acc"),
+                 accept = (u, t, Δ) -> (nacc[] += 1; (Δ <= 0.02 + 1e-12, "increment larger than 0.02")))
+    @test chk.converged && chk.s[end] ≈ 2.4 && all(diff(chk.s) .<= 0.02 + 1e-12) && nacc[] > length(chk.s) - 1
+    @test occursin("rejected: increment larger than 0.02", read(joinpath(dir, "acc.msg"), String))
+
+    prob, (g, ks, P) = snap_truss(); path = Tuple{Float64,Float64}[]
+    fresh = solve!(prob; control = DisplacementControl(1), steps = StepControl(Δt = 0.05, Δt_max = 0.1, t_end = 2.4), rtol = 1e-10,
+                   refresh_tangent = true, line_search_tangent = true, fhat = [0.0, P], callback = (t, u) -> (push!(path, (t, u[1])); nothing))
+    @test fresh.converged && fresh.n_residual == 0 && all(isapprox(t * P, g(w); atol = 1e-8) for (t, w) in path)
+    @test fresh.t_max ≈ ref.t_max rtol = 1e-2
+end
+
+@testset "stagnation acceptance" begin
+    # a residual with a tiny high-frequency ripple that the tangent leaves out (stand-in for contact or friction
+    # switching): Newton cannot get below the ripple, so a tight tolerance fails without rtol_stag
+    k, c, P, η, ω = 100.0, 4000.0, 50.0, 1e-5, 1e9
+    rf(u, t) = k * u[1] + c * u[1]^3 - P * t + η * sin(ω * u[1])
+    mk(memo) = IncrementalProblem(K = sparse(fill(1.0, 1, 1)),
+        residual! = (r, u, t) -> (r[1] = rf(u, t) + (memo && u[1] in seen ? 1.0 : 0.0); push!(seen, u[1]); nothing),
+        tangent! = (K, r, u, t) -> (r[1] = rf(u, t) + (memo && u[1] in seen ? 1.0 : 0.0); push!(seen, u[1]); K[1, 1] = k + 3c * u[1]^2; nothing),
+        commit! = (u, t) -> empty!(seen), restore! = () -> empty!(seen),       # `seen` holds the points of this attempt only
+        force_scale = (u, t) -> P)
+    seen = Set{Float64}(); steps = StepControl(Δt = 0.1, Δt_max = 0.25, Δt_min = 1e-3)
+    tight = solve!(mk(false); steps, rtol = 1e-12)
+    @test !tight.converged
+    empty!(seen); dir = mktempdir()
+    out = solve!(mk(false); steps, rtol = 1e-12, rtol_stag = 1e-5, base = joinpath(dir, "stag"), describe_dof = i -> "dof $i")
+    e = 0.1; for _ in 1:60; e -= (k * e + c * e^3 - P) / (k + 3c * e^2); end
+    @test out.converged && out.n_stag > 0 && isapprox(out.u[1], e; rtol = 1e-6)
+    msg = read(joinpath(dir, "stag.msg"), String)
+    @test occursin("accepted: Newton stagnated", msg) && occursin("r = ", msg) && occursin("accepted on stagnation", read(joinpath(dir, "stag.sta"), String))
+    # a model whose state moves when the same point is evaluated again: the re-check refuses the acceptance
+    empty!(seen)
+    moved = solve!(mk(true); steps, rtol = 1e-12, rtol_stag = 1e-5, base = joinpath(dir, "moved"))
+    @test moved.n_stag == 0 && occursin("not accepted", read(joinpath(dir, "moved.msg"), String))
+end
+
 @testset "threaded cell loop" begin
     groups = [collect(1:1000), collect(1001:1037), collect(1038:5000)]
     hits = zeros(Int, 5000); tasks = zeros(Int, 5000)

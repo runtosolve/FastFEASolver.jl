@@ -91,19 +91,38 @@ end
 
 """
     DisplacementControl(dofs, weights = ones(length(dofs)))
+    DisplacementControl([(dofs₁, weights₁), (dofs₂, weights₂), …])
 
 Displacement control with the load factor as an unknown (Batoz and Dhatt 1979). The external load must be
 proportional to `t`, so that the residual is `g(u) − t f̂`. Each increment prescribes the change of the control
 displacement `s = Σ weights[i] u[dofs[i]]`, and Newton solves for `u` and `t` together, with two right-hand sides per
 factorization. `t` can fall: the solver passes a limit point and follows the unloading branch.
 
+With several groups, the group with the largest `s` at the start of an increment controls that increment. Use one
+group per location that can soften (e.g. the two supports of a beam): past the peak the softening location drives the
+run while the others unload. A single summed group can snap back there, when the unloading parts spring back as fast
+as the softening one deforms.
+
+The control value is read from `u` at the start of every increment, so a control error accepted at convergence (see
+`control_tol` in [`solve!`](@ref)) does not accumulate.
+
 With this control `StepControl`'s `Δt`, `Δt_min`, `Δt_max`, `t_end` and `breakpoints` are in units of `s`.
 """
 struct DisplacementControl
-    dofs::Vector{Int}
-    weights::Vector{Float64}
+    groups::Vector{Tuple{Vector{Int},Vector{Float64}}}
+    function DisplacementControl(groups::AbstractVector)
+        isempty(groups) && error("DisplacementControl: no control group")
+        gs = [(collect(Int, d), collect(Float64, w)) for (d, w) in groups]
+        all(length(d) == length(w) && !isempty(d) for (d, w) in gs) || error("DisplacementControl: each group needs as many weights as dofs")
+        return new(gs)
+    end
 end
-DisplacementControl(dofs::AbstractVector{<:Integer}) = DisplacementControl(collect(Int, dofs), ones(length(dofs)))
-DisplacementControl(dof::Integer) = DisplacementControl([Int(dof)], [1.0])
-DisplacementControl(dofs::AbstractVector{<:Integer}, w::AbstractVector{<:Real}) = DisplacementControl(collect(Int, dofs), collect(Float64, w))
-control_value(c::DisplacementControl, u) = sum(c.weights[i] * u[c.dofs[i]] for i in eachindex(c.dofs))
+DisplacementControl(dofs::AbstractVector{<:Integer}) = DisplacementControl([(dofs, ones(length(dofs)))])
+DisplacementControl(dof::Integer) = DisplacementControl([([Int(dof)], [1.0])])
+DisplacementControl(dofs::AbstractVector{<:Integer}, w::AbstractVector{<:Real}) = DisplacementControl([(dofs, w)])
+function control_value(c::DisplacementControl, u, g::Int = 1)
+    d, w = c.groups[g]
+    return sum(w[i] * u[d[i]] for i in eachindex(d))
+end
+"the group with the largest control value (the first one if several are equal)"
+control_group(c::DisplacementControl, u) = length(c.groups) == 1 ? 1 : argmax([control_value(c, u, g) for g in eachindex(c.groups)])
